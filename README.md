@@ -1,6 +1,8 @@
 # Classic Microsoft Purview metadata extraction accelerator
 
-Export **catalog metadata, not source data**, from an existing classic Microsoft Purview account before migration. This read-only Python reference implementation writes a versioned archive and CSVs. It does not depend on Microsoft Fabric or a destination catalog, and it does not import into one.
+Export **catalog metadata, not source data**, from an existing classic Microsoft Purview account before migration. This general-purpose, read-only Python sample writes a versioned JSON archive and CSVs. It does not require Microsoft Fabric or a destination catalog, and it does not import into one.
+
+This is an independent open-source project, not an official Microsoft project.
 
 Microsoft has announced [November 12, 2027](https://aka.ms/DG-Deprecation) as the end-of-support date for Purview **data governance**. The announcement does not retire Purview security and compliance features.
 
@@ -11,7 +13,7 @@ Microsoft has announced [November 12, 2027](https://aka.ms/DG-Deprecation) as th
 - Glossary terms, categories, related terms and assignments, type definitions, and dataset/process lineage.
 - The JSON response bodies as returned by the API, plus CSVs for review. Offline commands can rebuild, verify, and compare exports without credentials or network access.
 
-This is a **pilot-ready reference, not a certified migration tool**. It does not export scan settings, role assignments, source data, credentials, workflows, or data access policies, and does not resolve identities through Microsoft Graph. A full export covers the supplied collection inventory; it cannot discover a collection that was left out or hidden by permissions.
+This is a **reference sample, not a supported migration tool**. Automated tests use synthetic API responses. Validate the pilot on your own account before relying on a full export. The sample does not export scan settings, role assignments, source data, credentials, workflows, or data access policies, and does not resolve identities through Microsoft Graph. A full export covers the supplied collection inventory; it cannot discover a collection that was left out or hidden by permissions.
 
 ## Install
 
@@ -43,19 +45,19 @@ If needed, supply `AZURE_CLIENT_CERTIFICATE_PASSWORD` through your approved secr
 
 ## Run a small pilot
 
-Use short **collection IDs**, not display names. Start with a known nonempty collection and one staff-curated business asset whose related records a steward can check in the classic portal.
+Start with one known nonempty collection and one asset you can check in the classic portal. A table with a curated description and known columns is a good starting point. In the example below, replace `sample-collection-id` with your collection's short **ID**, not its display name, and `Orders` with the asset's exact name.
 
 ```text
-python -m purview_export check --collection finance-id
-python -m purview_export find "Pilot agreement" --collection root-id
-python -m purview_export run --collection root-id --collection finance-id
+python -m purview_export check --collection sample-collection-id
+python -m purview_export find "Orders" --collection sample-collection-id
+python -m purview_export run --collection sample-collection-id
 python -m purview_export verify --run "<run folder printed by run>"
 ```
 
 - `check` probes search, entity details, type definitions, and glossary access. Term and lineage calls that lack a suitable sample are reported as not exercised. A visible sample is not proof of access to every collection.
-- `find` prints matching asset metadata to the local console. Add any relevant `typeName` values to `business_asset_types` in your local settings.
+- `find` prints matching asset metadata to the local console. If you also use custom business assets, look up a representative one and add its `typeName` to `business_asset_types` in your local settings. Otherwise, leave the list empty.
 - `run --collection` searches **only the explicitly supplied collection IDs** for primary assets; add child and root collections explicitly. Definitions and glossary reads are account-level, and bulk entity/lineage responses can contain linked metadata outside the primary scope. Unresolved edges go in `external_references.csv`; add the linked target's collection explicitly if it is in the approved pilot scope.
-- Have the steward compare the agreement with the archive: IDs, business attributes, links to tables and columns, glossary definitions and term assignments, and applicable lineage. Compare known hierarchy to the portal. The exporter preserves returned term hierarchy information and does not assume an undocumented query parameter retrieves every parent; obtain an approved portal export or inventory as a separate fallback if needed.
+- Compare the asset's exported ID, description, columns, glossary assignments, and applicable lineage with the portal. If you include a business asset, also verify its custom fields and links to tables and columns. The exporter preserves returned term hierarchy information but does not guarantee every parent was returned; compare any hierarchy you need to migrate with the portal and obtain an approved portal export or inventory if needed.
 
 ## Full export and refresh
 
@@ -95,3 +97,11 @@ python -m pytest
 ```
 
 Tests use made-up API responses and do not call Azure. The workflow runs on Windows and Linux with Python 3.12 and 3.14.
+
+## Report a problem
+
+Include the Python version, operating system, command name, and a sanitized error or synthetic reproduction. Do not share real settings files, credentials, exported metadata, or unredacted logs.
+
+## License
+
+This project is available under the [MIT License](./LICENSE). Third-party dependencies retain their own licenses.
