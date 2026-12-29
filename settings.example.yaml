@@ -1,0 +1,18 @@
+# Use the Azure account's confirmed cloud, not the Microsoft 365 plan.
+cloud: commercial
+# Use the account origin or Atlas endpoint from the Azure portal.
+purview_endpoint: https://contoso-purview.purview.azure.com
+# Required for government, after confirming the Purview resource audience:
+# purview_token_scope: https://<confirmed-resource>/.default
+
+# Required for run. Create and approve the directory before running.
+# output_folder: 'D:\ApprovedMetadataExports'
+
+# Short collection IDs, not display names. Supply independent exact counts for --all.
+# Use null for any pilot collection whose count is not yet known.
+expected_collections: {}
+# Match the typeName returned by find in your environment.
+business_asset_types: []
+
+requests_per_second: 10
+batch_size: 25
