@@ -1,13 +1,13 @@
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
-import re
 from typing import Self
 
-from .client import API_VERSION, ApiError, Client
-from .settings import ExportError, Json, Settings, object_data, records, required_text
+from .client import API_VERSION, ApiError, Client, Collection
+from .settings import ExportError, Json, Settings, collection_id, object_data, records, required_text
 
 
 SCHEMA_VERSION = 1
@@ -16,6 +16,15 @@ SCHEMA_LINKS = {"tabular_schema", "attachedSchema", "composeSchema"}
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def utc_millis(value: object) -> str | None:
+    if type(value) is int:
+        try:
+            return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=value)).isoformat()
+        except OverflowError:
+            raise ExportError("updateTime: timestamp is out of range") from None
+    return None
 
 
 def write_json(path: Path, value: object) -> None:
@@ -129,11 +138,114 @@ def search_ids(entries: Iterable[Json]) -> Iterator[str]:
             yield required_text(row.get("id"), "asset search ID")
 
 
-def bulk_index(body: object) -> tuple[dict[str, Json], dict[str, Json]]:
-    response = object_data(body, "entity bulk")
-    entities = {entity_id(entity): entity for entity in records(response.get("entities"), "bulk entities")}
-    referred = object_data(response.get("referredEntities") or {}, "bulk referred entities")
-    return entities, {key: object_data(value, "referred entity") for key, value in referred.items()}
+@dataclass
+class BulkIndex:
+    entities: dict[str, Json] = field(default_factory=dict)
+    referred: dict[str, Json] = field(default_factory=dict)
+    gaps: list[str] = field(default_factory=list)
+
+
+def validate_bulk_entity(entity: Json, types: Types) -> None:
+    entity_type(entity)
+    utc_millis(entity.get("updateTime"))
+    for field_name in ("attributes", "relationshipAttributes", "customAttributes", "businessAttributes", "contacts"):
+        if entity.get(field_name) is not None:
+            object_data(entity[field_name], field_name)
+    for group in (entity.get("businessAttributes") or {}).values():
+        object_data(group, "managed attribute group")
+    for entries in (entity.get("contacts") or {}).values():
+        for contact in records(entries, "contacts"):
+            required_text(contact.get("id"), "contact ID")
+    if entity.get("classifications") is not None:
+        records(entity["classifications"], "classifications")
+    labels = entity.get("labels")
+    if labels is not None and (not isinstance(labels, list) or any(not isinstance(label, str) for label in labels)):
+        raise ExportError("labels: expected an array of strings")
+    for value in (entity.get("relationshipAttributes") or {}).values():
+        for ref in references(value):
+            entity_id(ref)
+            if ref.get("relationshipAttributes") is not None:
+                object_data(ref["relationshipAttributes"], "relationship details")
+    for _, ref in types.schema_references(entity):
+        entity_id(ref)
+
+
+def bulk_index(body: object, types: Types) -> BulkIndex:
+    result = BulkIndex()
+
+    def add(target: dict[str, Json], value: object, label: str, expected_id: str | None = None) -> None:
+        try:
+            entity = object_data(value, "entity")
+            guid = entity_id(entity)
+            if expected_id is None:
+                label = f"{label} {guid!r}"
+            elif guid != expected_id:
+                raise ExportError("GUID does not match the referred entity key")
+            validate_bulk_entity(entity, types)
+            if guid in target:
+                raise ExportError("duplicate GUID within the batch")
+        except ExportError as exc:
+            result.gaps.append(f"{label}: {exc}")
+        else:
+            target[guid] = entity
+
+    if not isinstance(body, dict):
+        result.gaps.append("entity bulk: expected a JSON object")
+        return result
+    entities = body.get("entities")
+    if isinstance(entities, list):
+        for index, value in enumerate(entities, 1):
+            add(result.entities, value, f"entity at position {index}")
+    else:
+        result.gaps.append("bulk entities: expected a JSON array")
+    referred = body.get("referredEntities")
+    if isinstance(referred, dict):
+        for key, value in referred.items():
+            add(result.referred, value, f"referred entity {key!r}", key)
+    elif referred is not None:
+        result.gaps.append("bulk referred entities: expected a JSON object")
+    return result
+
+
+def visible_collections(client: Client) -> dict[str, Collection]:
+    try:
+        return client.collections()
+    except ApiError as exc:
+        if exc.status == 403:
+            raise ExportError(
+                f"{exc}; ask your collection administrator for exact IDs and use --collection without --include-children"
+            ) from None
+        raise
+
+
+def resolve_collections(client: Client, ids: list[str], names: list[str], include_children: bool = False) -> list[str]:
+    selected = {collection_id(key, "--collection") for key in ids}
+    if not ids and not names:
+        raise ExportError("select at least one collection with --collection or --collection-name")
+    if not names and not include_children:
+        return sorted(selected)
+    visible = visible_collections(client)
+    for name in names:
+        matches = sorted(key for key, item in visible.items() if item.name == name)
+        if not matches:
+            raise ExportError(f"collection name {name!r} is not visible; use an exact ID with --collection")
+        if len(matches) > 1:
+            raise ExportError(f"collection name {name!r} is ambiguous ({', '.join(matches)}); use --collection")
+        selected.add(matches[0])
+    if include_children:
+        unknown = selected - visible.keys()
+        if unknown:
+            raise ExportError(f"cannot expand collections that are not visible: {', '.join(sorted(unknown))}")
+        children: dict[str, list[str]] = defaultdict(list)
+        for key, item in visible.items():
+            if item.parent_id is not None:
+                children[item.parent_id].append(key)
+        pending = list(selected)
+        while pending:
+            descendants = set(children[pending.pop()]) - selected
+            selected.update(descendants)
+            pending.extend(descendants)
+    return sorted(selected)
 
 
 def pick_scope(settings: Settings, all_collections: bool, collections: list[str] | None) -> tuple[str, dict[str, int | None]]:
@@ -141,7 +253,7 @@ def pick_scope(settings: Settings, all_collections: bool, collections: list[str]
         if not settings.expected_collections or None in settings.expected_collections.values():
             raise ExportError("--all requires an independently verified collection inventory with an exact count for each collection")
         return "full", dict(sorted(settings.expected_collections.items()))
-    if not collections or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", item) for item in collections):
+    if not collections:
         raise ExportError("use --collection with a valid collection ID")
     return "trial", {key: settings.expected_collections.get(key) for key in sorted(set(collections))}
 
@@ -182,18 +294,18 @@ def collect_responses(client: Client, archive: Archive) -> None:
 
     def fetch_batch(guids: list[str], purpose: str) -> None:
         try:
-            main, extra = bulk_index(client.entities(guids, purpose))
-            entities.update(main)
-            referred.update(extra)
+            batch = bulk_index(client.entities(guids, purpose), types)
+            # Projection reports malformed records from the saved response, including in offline verification.
+            entities.update(batch.entities)
+            referred.update(batch.referred)
         except ApiError as exc:
-            if len(guids) > 1 and exc.status in {400, 404, 414}:
+            if len(guids) > 1 and exc.status in {400, 404, 413, 414}:
                 middle = len(guids) // 2
                 fetch_batch(guids[:middle], purpose)
                 fetch_batch(guids[middle:], purpose)
             else:
-                archive.gap(purpose, f"{len(guids)} requested records: {exc}")
-        except ExportError as exc:
-            archive.gap(purpose, str(exc))
+                context = guids[0] if len(guids) == 1 else f"{len(guids)} requested records"
+                archive.gap(purpose, f"{context}: {exc}")
 
     fetch(sorted(ids), "assets")
     pending = list(entities.values())

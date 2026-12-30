@@ -8,7 +8,10 @@ import sys
 import requests
 
 from .client import Client
-from .collect import Archive, Types, bulk_index, collect, entity_id, entity_type, pick_scope, search_ids
+from .collect import (
+    Archive, Types, bulk_index, collect, entity_id, entity_type, pick_scope, resolve_collections, search_ids,
+    visible_collections,
+)
 from .settings import ExportError, Json, Settings, records, service_principal
 from .tables import Projection, compare
 
@@ -17,15 +20,20 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Export metadata from classic Microsoft Purview without modifying it.")
     parser.add_argument("--settings", type=Path, default=Path("settings.yaml"), help="live command configuration")
     commands = parser.add_subparsers(dest="command", required=True)
-    check = commands.add_parser("check", help="probe catalog access without writing an archive")
-    check.add_argument("--collection", required=True, help="known nonempty collection ID")
+    check = commands.add_parser("check", help="list visible collections or probe a known nonempty collection")
+    check_scope = check.add_mutually_exclusive_group()
+    check_scope.add_argument("--collection", help="known nonempty collection ID")
+    check_scope.add_argument("--collection-name", help="exact display name of a known nonempty collection")
     find = commands.add_parser("find", help="show matching asset metadata on the local console")
     find.add_argument("name")
-    find.add_argument("--collection", action="append", required=True, help="collection ID; may be repeated")
+    find_scope = find.add_mutually_exclusive_group(required=True)
     run = commands.add_parser("run", help="capture responses, write CSVs, and verify")
-    scope = run.add_mutually_exclusive_group(required=True)
-    scope.add_argument("--all", action="store_true", help="all collections in the independent inventory")
-    scope.add_argument("--collection", action="append", help="exact collection ID; may be repeated")
+    run_scope = run.add_mutually_exclusive_group(required=True)
+    run_scope.add_argument("--all", action="store_true", help="all collections in the independent inventory")
+    for command, scope in ((find, find_scope), (run, run_scope)):
+        scope.add_argument("--collection", action="append", help="exact collection ID; may be repeated")
+        scope.add_argument("--collection-name", action="append", help="exact display name; may be repeated")
+        command.add_argument("--include-children", action="store_true", help="also search visible descendants of selected collections")
     for name, description in (
         ("tables", "rebuild the CSVs offline"),
         ("verify", "check an existing archive offline"),
@@ -60,10 +68,12 @@ def check_access(client: Client, collection: str) -> int:
         return guid
 
     def full_read(guid: str) -> Json:
-        entities, _ = bulk_index(client.entities([guid], "check"))
-        if guid not in entities or entities[guid].get("collectionId") != collection:
+        batch = bulk_index(client.entities([guid], "check"), Types())
+        if batch.gaps:
+            raise ExportError("; ".join(batch.gaps))
+        if guid not in batch.entities or batch.entities[guid].get("collectionId") != collection:
             raise ExportError("sample entity missing or in an unexpected collection")
-        return entities[guid]
+        return batch.entities[guid]
 
     guid = probe("Asset search", sample)
     record = probe("Full entity", lambda: full_read(guid)) if guid is not None else None
@@ -84,6 +94,18 @@ def check_access(client: Client, collection: str) -> int:
     return int(bool(gaps))
 
 
+def list_collections(client: Client) -> int:
+    visible = visible_collections(client)
+    if not visible:
+        print("No collections are visible; ask your collection administrator for a known ID.", file=sys.stderr)
+        return 1
+    print("Visible collections (not a complete inventory):")
+    print("ID\tDisplay name\tParent ID")
+    for key, item in sorted(visible.items()):
+        print(f"{key}\t{json.dumps(item.name)}\t{item.parent_id or '-'}")
+    return 0
+
+
 def find(client: Client, name: str, collections: list[str]) -> int:
     ids: set[str] = set()
     for collection in sorted(set(collections)):
@@ -95,17 +117,22 @@ def find(client: Client, name: str, collections: list[str]) -> int:
     batch_size = client.settings.batch_size
     ordered = sorted(ids)
     matches = set()
+    malformed = False
     for start in range(0, len(ordered), batch_size):
-        batch = ordered[start:start + batch_size]
-        entities, _ = bulk_index(client.entities(batch, "find"))
-        for guid in batch:
-            if guid in entities:
-                print(json.dumps(entities[guid], indent=2))
+        guids = ordered[start:start + batch_size]
+        batch = bulk_index(client.entities(guids, "find"), Types())
+        for gap in batch.gaps:
+            print(f"find: {gap}", file=sys.stderr)
+            malformed = True
+        for guid in guids:
+            entity = batch.entities.get(guid)
+            if entity is not None and entity.get("collectionId") in collections:
+                print(json.dumps(entity, indent=2))
                 matches.add(guid)
     if matches != ids:
         print("One or more search hits could not be fetched in full.", file=sys.stderr)
         return 1
-    return 0
+    return int(malformed)
 
 
 def execute(args: argparse.Namespace) -> int:
@@ -120,14 +147,28 @@ def execute(args: argparse.Namespace) -> int:
         print("Verification gaps; see csv/run_log.csv." if result else "Mechanical checks passed; steward sign-off is separate.")
         return result
 
+    if args.command == "run" and args.all and args.include_children:
+        raise ExportError("--include-children applies only to explicitly selected collections, not --all")
     settings = Settings.load(args.settings)
     with requests.Session() as session:
         client = Client(settings, service_principal(settings), session)
         if args.command == "check":
-            return check_access(client, args.collection)
-        if args.command == "find":
-            return find(client, args.name, args.collection)
-        mode, inventory = pick_scope(settings, args.all, args.collection)
+            if args.collection is None and args.collection_name is None:
+                return list_collections(client)
+            [key] = resolve_collections(
+                client, [args.collection] if args.collection is not None else [],
+                [args.collection_name] if args.collection_name is not None else [],
+            )
+            return check_access(client, key)
+        if args.command == "run" and args.all:
+            mode, inventory = pick_scope(settings, True, None)
+        else:
+            collections = resolve_collections(
+                client, args.collection or [], args.collection_name or [], args.include_children,
+            )
+            if args.command == "find":
+                return find(client, args.name, collections)
+            mode, inventory = pick_scope(settings, False, collections)
         root = settings.output_root(args.settings)
         archive = Archive.create(root, settings, mode, inventory)
         print(f"Run folder: {archive.path}", flush=True)

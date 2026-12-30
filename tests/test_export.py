@@ -1,7 +1,7 @@
 import csv
 import json
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from azure.core.credentials import AccessToken
 import pytest
@@ -34,6 +34,14 @@ class Catalog:
         self.search_ceiling = False
         self.throttle = False
         self.repeated_page = False
+        self.deny_collections = False
+        self.duplicate_collection_name = False
+        self.collections_next_link = (
+            "https://contoso.purview.azure.com/account/collections?api-version=2019-11-01-preview&$skipToken="
+            + quote("page+2=")
+        )
+        self.bulk_status = None
+        self.bulk_requests = []
         self.calls = []
 
     def request(self, method, url, *, params, json, auth, headers, allow_redirects, timeout):
@@ -54,6 +62,16 @@ class Catalog:
             response = requests.Response()
             response.status_code = 403
             return response
+        if path == "/account/collections" and self.deny_collections:
+            response = requests.Response()
+            response.status_code = 403
+            return response
+        if path.endswith("/entity/bulk"):
+            self.bulk_requests.append(params["guid"])
+            if self.bulk_status and len(params["guid"]) > 1:
+                response = requests.Response()
+                response.status_code = self.bulk_status
+                return response
         body = self.payload(path, params, json)
         response = requests.Response()
         response.status_code = 200
@@ -61,6 +79,17 @@ class Catalog:
         return response
 
     def payload(self, path, params, payload):
+        if path == "/account/collections":
+            assert params["api-version"] == "2019-11-01-preview"
+            if "$skipToken" in params:
+                assert params["$skipToken"] == "page+2="
+                return {"value": [
+                    {"name": "finance", "friendlyName": "Finance", "parentCollection": {"referenceName": "root"}},
+                    {"name": "empty", "friendlyName": "Finance" if self.duplicate_collection_name else "Archive",
+                     "parentCollection": {"referenceName": "finance"}},
+                ]}
+            return {"value": [{"name": "root", "friendlyName": "Root"}], "nextLink": self.collections_next_link}
+        assert params["api-version"] == "2023-09-01"
         if path.endswith("/search/query"):
             query = payload["filter"]
             if "and" in query:
@@ -70,9 +99,12 @@ class Catalog:
                 return {"value": [], "@search.count": 100_000, "@search.count.approximate": True}
             if collection == "root":
                 return {"value": [{"id": "agreement", "name": "agreement", "entityType": "dsa"}], "@search.count": 1}
+            if collection == "empty":
+                return {"value": [], "@search.count": 0}
             if payload.get("continuationToken") and not self.repeated_page:
                 return {"value": [{"id": "destination", "entityType": "table"}], "@search.count": 2}
-            return {"value": [{"id": "orders", "entityType": "table"}], "@search.count": 2, "continuationToken": "more"}
+            return {"value": [{"id": "orders", "name": "Orders", "entityType": "table"}],
+                    "@search.count": 2, "continuationToken": "more"}
         if path.endswith("/types/typedefs"):
             return {"entityDefs": [
                 {"name": "dsa"}, {"name": "column"}, {"name": "tabular_schema"},
@@ -169,6 +201,7 @@ def test_full_export_rebuilds_and_verifies_without_network(trial, monkeypatch):
     code, run = invoke(trial, "run", "--all")
     assert code == 0
     assert run is not None
+    assert all(path != "/account/collections" for path, _ in stub.calls)
     assert any(payload and payload.get("continuationToken") == "more" for _, payload in stub.calls)
     assert {row["id"] for row in table(run, "assets")} == {"orders", "destination", "agreement"}
     assert table(run, "business_assets")[0]["id"] == "agreement"
@@ -206,6 +239,113 @@ def test_trial_marks_cross_collection_references_without_escaping_scope(trial):
     assert {row["to_id"] for row in table(run, "external_references")} == {"orders", "email"}
     assert table(run, "assets")[0]["collection_id"] == "root"
     assert all(not query or query["filter"]["collectionId"] == "root" for _, query in stub.calls)
+
+
+def test_collection_discovery_lists_pages_and_only_expands_when_requested(trial, capsys):
+    stub, _, _ = trial
+    assert invoke(trial, "check") == (0, None)
+    assert 'finance\t"Finance"\troot' in capsys.readouterr().out
+    assert [path for path, _ in stub.calls] == ["/account/collections", "/account/collections"]
+
+    assert invoke(trial, "check", "--collection-name", "Finance") == (0, None)
+    stub.calls.clear()
+    assert invoke(trial, "find", "Orders", "--collection-name", "Finance") == (0, None)
+    assert '"guid": "orders"' in capsys.readouterr().out
+    assert {query["filter"]["and"][0]["collectionId"] for _, query in stub.calls if query} == {"finance"}
+
+    stub.calls.clear()
+    code, run = invoke(trial, "run", "--collection-name", "Root", "--include-children")
+    assert code == 0 and run is not None
+    assert {query["filter"]["collectionId"] for _, query in stub.calls if query} == {"root", "finance", "empty"}
+    assert {row["collection_id"] for row in table(run, "assets")} == {"root", "finance"}
+    assert invoke(trial, "run", "--all", "--include-children") == (2, None)
+
+
+def test_collection_names_fail_closed_and_exact_ids_bypass_listing(trial, capsys):
+    stub, _, _ = trial
+    stub.duplicate_collection_name = True
+    assert invoke(trial, "run", "--collection-name", "Finance") == (2, None)
+    assert "ambiguous (empty, finance)" in capsys.readouterr().err
+    assert all(not query for _, query in stub.calls)
+
+    stub.deny_collections = True
+    assert invoke(trial, "check") == (2, None)
+    assert "HTTP 403" in capsys.readouterr().err
+    assert invoke(trial, "run", "--collection", "finance", "--include-children") == (2, None)
+    assert "use --collection without --include-children" in capsys.readouterr().err
+    stub.calls.clear()
+    assert invoke(trial, "check", "--collection", "finance") == (0, None)
+    assert all(path != "/account/collections" for path, _ in stub.calls)
+
+
+@pytest.mark.parametrize("next_link", [
+    "https://other.example/account/collections?$skipToken=2",
+    "/datamap/api/atlas/v2/glossary?$skipToken=2",
+    "?$skipToken=2&api-version=2023-09-01",
+])
+def test_collection_pagination_rejects_unexpected_next_links(trial, capsys, next_link):
+    stub, _, _ = trial
+    stub.collections_next_link = next_link
+    assert invoke(trial, "check") == (2, None)
+    assert "nextLink" in capsys.readouterr().err
+    assert [path for path, _ in stub.calls] == ["/account/collections"]
+
+
+@pytest.mark.parametrize(("expected", "status", "result", "note"), [
+    (None, 0, "note", "no hits; confirm"),
+    (0, 0, "ok", "expected empty"),
+    (1, 1, "gap", "independent count 1 vs 0"),
+])
+def test_empty_collection_reports_expectation(trial, expected, status, result, note):
+    _, config, _ = trial
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data["expected_collections"]["empty"] = expected
+    config.write_text(yaml.safe_dump(data), encoding="utf-8")
+    code, run = invoke(trial, "run", "--collection", "empty")
+    assert code == status and run is not None
+    messages = [row for row in table(run, "run_log") if row["note"].startswith("empty:")]
+    assert len(messages) == 1
+    assert messages[0]["result"] == result and note in messages[0]["note"]
+
+
+def test_malformed_bulk_records_keep_valid_peers_and_raw_archive(trial, monkeypatch):
+    stub, _, _ = trial
+    original = stub.payload
+
+    def malformed(path, params, payload):
+        response = original(path, params, payload)
+        if path.endswith("/entity/bulk") and "orders" in params["guid"]:
+            destination = next(row for row in response["entities"] if row["guid"] == "destination")
+            destination["relationshipAttributes"] = "not an object"
+            response["entities"].insert(0, None)
+            response["referredEntities"]["bad-ref"] = []
+        return response
+
+    monkeypatch.setattr(stub, "payload", malformed)
+    code, run = invoke(trial, "run", "--collection", "finance")
+    assert code == 1 and run is not None
+    assert [row["id"] for row in table(run, "assets")] == ["orders"]
+    assert [row["id"] for row in table(run, "columns")] == ["email"]
+    gaps = [row["note"] for row in table(run, "run_log") if row["result"] == "gap" and row["area"] == "assets"]
+    assert any("position 1" in note for note in gaps)
+    assert any("destination" in note and "relationshipAttributes" in note for note in gaps)
+    assert any("bad-ref" in note for note in gaps)
+    assert any("not an object" in path.read_text(encoding="utf-8") for path in (run / "raw").glob("*.json"))
+    assert __main__.main(["tables", "--run", str(run)]) == 1
+    assert [row["id"] for row in table(run, "assets")] == ["orders"]
+
+
+@pytest.mark.parametrize(("failure", "status", "tail"), [
+    (413, 0, [["destination"], ["orders"], ["email"]]),
+    (403, 1, []),
+    (429, 1, [["destination", "orders"]] * 5),
+])
+def test_bulk_only_splits_failures_that_can_be_fixed_by_smaller_batches(trial, failure, status, tail):
+    stub, _, _ = trial
+    stub.bulk_status = failure
+    code, run = invoke(trial, "run", "--collection", "finance")
+    assert code == status and run is not None
+    assert stub.bulk_requests == [["destination", "orders"], *tail]
 
 
 def test_refusal_and_missing_entities_are_full_run_gaps(trial):

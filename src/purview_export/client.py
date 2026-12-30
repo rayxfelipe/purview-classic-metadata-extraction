@@ -1,20 +1,25 @@
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import re
 from time import monotonic, sleep, time
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from azure.core.credentials import TokenCredential
 from azure.core.exceptions import AzureError
 import requests
 
-from .settings import ExportError, Json, Settings, object_data, records, required_text
+from .settings import ExportError, Json, Settings, collection_id, object_data, records, required_text
 
 
 ATLAS = "/datamap/api/atlas/v2"
 API_VERSION = "2023-09-01"
+COLLECTIONS_API_VERSION = "2019-11-01-preview"
+COLLECTIONS_ROUTE = "/account/collections"
 SEARCH_LIMIT = 100_000
 PAGE_SIZE = 1000
 OPERATIONS = {
+    "collections": ("GET", COLLECTIONS_ROUTE),
     "search": ("POST", "/datamap/api/search/query"),
     "entities": ("GET", f"{ATLAS}/entity/bulk"),
     "types": ("GET", f"{ATLAS}/types/typedefs"),
@@ -26,6 +31,12 @@ OPERATIONS = {
     "relationship": ("GET", f"{ATLAS}/relationship/guid/{{key}}"),
 }
 type Capture = Callable[[str, str, object], None]
+
+
+@dataclass(frozen=True)
+class Collection:
+    name: str | None
+    parent_id: str | None
 
 
 class ApiError(ExportError):
@@ -60,7 +71,8 @@ class Client:
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
                 raise ExportError(f"{operation}: invalid resource ID")
             route = route.format(key=key)
-        query = {"api-version": API_VERSION, **(params or {})}
+        version = COLLECTIONS_API_VERSION if operation == "collections" else API_VERSION
+        query = {**(params or {}), "api-version": version}
         for attempt in range(6):
             try:
                 token = self.credential.get_token(self.settings.scope).token
@@ -105,6 +117,49 @@ class Client:
             sleep(wait)
         raise AssertionError("bounded retry loop exhausted")
 
+    def collections(self) -> dict[str, Collection]:
+        found: dict[str, Collection] = {}
+        seen_tokens: set[str] = set()
+        params: Json = {}
+        while True:
+            response = object_data(self.read("collections", params=params), "collections")
+            page = records(response.get("value"), "collection list")
+            for entry in page:
+                key = collection_id(entry.get("name"), "collection name field")
+                if key in found:
+                    raise ExportError("collections: duplicate collection ID")
+                name = entry.get("friendlyName")
+                parent = entry.get("parentCollection")
+                found[key] = Collection(
+                    required_text(name, "collection display name") if name is not None else None,
+                    collection_id(object_data(parent, "parent collection").get("referenceName"), "parent collection ID")
+                    if parent is not None else None,
+                )
+            next_link = response.get("nextLink")
+            if next_link is None or next_link == "":
+                return found
+            token = self.collection_page_token(required_text(next_link, "collections nextLink"))
+            if not page or token in seen_tokens:
+                raise ExportError("collections: pagination did not advance")
+            seen_tokens.add(token)
+            params = {"$skipToken": token}
+
+    def collection_page_token(self, next_link: str) -> str:
+        expected = self.settings.endpoint + COLLECTIONS_ROUTE
+        try:
+            link = urlsplit(urljoin(expected, next_link))
+            query = parse_qs(link.query, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            raise ExportError("collections: invalid nextLink") from None
+        if link._replace(query="").geturl() != expected:
+            raise ExportError("collections: nextLink is not on the configured account collections URL")
+        versions = query.pop("api-version", [COLLECTIONS_API_VERSION])
+        tokens = query.pop("$skipToken", [])
+        if query or versions != [COLLECTIONS_API_VERSION] or len(tokens) != 1:
+            raise ExportError("collections: invalid nextLink pagination parameters")
+        # Replay only the token on the fixed, allowlisted route.
+        return required_text(tokens[0], "collections skip token")
+
     def search(self, collection: str, *, name: str | None = None, limit: int = PAGE_SIZE) -> Iterator[list[Json]]:
         filters: list[Json] = [{"collectionId": collection}]
         if name is not None:
@@ -145,11 +200,11 @@ class Client:
                 yield entry
             offset += len(page)
 
-    def entities(self, guids: list[str], purpose: str) -> Json:
-        return object_data(self.read(
+    def entities(self, guids: list[str], purpose: str) -> object:
+        return self.read(
             "entities", capture_key=purpose,
             params={"guid": guids, "minExtInfo": "false", "ignoreRelationships": "false"},
-        ), "entity bulk")
+        )
 
 
 def retry_delay(value: str | None, attempt: int) -> float:

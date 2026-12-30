@@ -1,11 +1,12 @@
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
 import csv
 import json
 from pathlib import Path
 
 from .client import SEARCH_LIMIT
-from .collect import SCHEMA_LINKS, SCHEMA_VERSION, Types, bulk_index, entity_id, entity_type, read_json, references, search_ids
+from .collect import (
+    SCHEMA_LINKS, SCHEMA_VERSION, Types, bulk_index, entity_id, entity_type, read_json, references, search_ids, utc_millis,
+)
 from .settings import ExportError, Json, object_data, records, required_text
 
 
@@ -75,12 +76,6 @@ def csv_rows(path: Path, fields: str) -> list[dict[str, str]]:
         return list(reader)
 
 
-def utc_millis(value: object) -> str | None:
-    if type(value) is int:
-        return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=value)).isoformat()
-    return None
-
-
 def asset_row(source: str, entity: Json) -> Json:
     attrs = entity.get("attributes") or {}
     return {
@@ -132,11 +127,13 @@ class Projection:
         selected: dict[str, Json] = {}
         referred: dict[str, Json] = {}
         for purpose, body in data["entities"]:
-            main, extra = bulk_index(body)
-            primary.update(main)
-            referred.update(extra)
+            batch = bulk_index(body, types)
+            for gap in batch.gaps:
+                self.check(purpose, gap)
+            primary.update(batch.entities)
+            referred.update(batch.referred)
             if purpose == "assets":
-                selected.update(main)
+                selected.update(batch.entities)
         for guid, collection in sorted(ids.items()):
             record = selected.get(guid)
             if record is None or record.get("isIncomplete") is True:
@@ -180,25 +177,34 @@ class Projection:
         ids: dict[str, str] = {}
         for collection, expected in self.scope.items():
             responses = pages[collection]
-            if not responses or responses[-1].get("continuationToken"):
+            search_ok = bool(responses) and responses[-1].get("continuationToken") in (None, "")
+            if not search_ok:
                 self.check("search", f"{collection}: no terminating search page")
             entries = [item for page in responses for item in records(page.get("value"), "search items")]
             hit_ids = {required_text(row.get("id"), "asset search ID") for row in entries}
             actual = len(hit_ids)
             if actual != len(entries):
                 self.check("search", f"{collection}: duplicate search results")
+                search_ok = False
             if actual >= SEARCH_LIMIT:
                 self.check("search", f"{collection}: results reach the search ceiling")
+                search_ok = False
             for page in responses:
                 count = page.get("@search.count")
                 if type(count) is int and (count >= SEARCH_LIMIT or (count != actual and not page.get("@search.count.approximate"))):
                     self.check("search", f"{collection}: service returned {count} vs {actual} distinct hits")
+                    search_ok = False
                     break
             if expected is not None and actual != expected:
                 self.check("inventory", f"{collection}: independent count {expected} vs {actual} distinct hits")
             elif self.full and expected is None:
                 self.check("inventory", f"{collection}: no independent count")
-            else:
+            elif search_ok and actual == 0:
+                if expected == 0:
+                    self.check("search", f"{collection}: expected empty (0 distinct hits)", "ok")
+                else:
+                    self.check("inventory", f"{collection}: no hits; confirm the collection ID, access and expected count", "note")
+            elif search_ok:
                 self.check("search", f"{collection}: {actual} distinct hits", "ok")
             for guid in search_ids(entries):
                 if guid in ids and ids[guid] != collection:

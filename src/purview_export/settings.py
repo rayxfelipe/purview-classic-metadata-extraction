@@ -37,6 +37,12 @@ def required_text(value: object, context: str) -> str:
     return value
 
 
+def collection_id(value: object, context: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", value):
+        raise ExportError(f"{context}: use a valid collection ID, not a display name")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     endpoint: str
@@ -80,8 +86,7 @@ class Settings:
 
         inventory = object_data(data.get("expected_collections", {}), "expected_collections")
         for key, count in inventory.items():
-            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
-                raise ExportError("expected_collections keys must be collection IDs, not display names")
+            collection_id(key, "expected_collections key")
             if count is not None and (type(count) is not int or count < 0):
                 raise ExportError("expected_collections values must be nonnegative counts or null for a pilot")
         types = data.get("business_asset_types", [])

@@ -13,7 +13,7 @@ Microsoft has announced [November 12, 2027](https://aka.ms/DG-Deprecation) as th
 - Glossary terms, categories, related terms and assignments, type definitions, and dataset/process lineage.
 - The JSON response bodies as returned by the API, plus CSVs for review. Offline commands can rebuild, verify, and compare exports without credentials or network access.
 
-This is a **reference sample, not a supported migration tool**. Automated tests use synthetic API responses. Validate the pilot on your own account before relying on a full export. The sample does not export scan settings, role assignments, source data, credentials, workflows, or data access policies, and does not resolve identities through Microsoft Graph. A full export covers the supplied collection inventory; it cannot discover a collection that was left out or hidden by permissions.
+This is a **reference sample, not a supported migration tool**. The sample does not export source data, scan settings, role assignments, credentials, workflows, or data access policies, and does not resolve identities through Microsoft Graph. **Unified Catalog objects** such as governance domains, data products, critical data elements, objectives and key results, and Unified Catalog glossary terms are out of scope. A full export covers only the independently supplied collection inventory. Validate the pilot on your own account before relying on a full export.
 
 ## Install
 
@@ -29,7 +29,7 @@ On Linux, use `.venv/bin/python` instead of `.\.venv\Scripts\python.exe` and `cp
 
 ## Prepare access and storage
 
-1. In the Azure portal, open the Purview account's **Properties** and [find its Atlas endpoint](https://learn.microsoft.com/en-us/purview/data-gov-api-atlas-2-2#atlas-endpoint). Use the account origin or the Atlas endpoint ending in `/datamap`. Set `cloud` based on **where the account is hosted**, not its Microsoft 365 plan. [Microsoft 365 GCC uses worldwide Graph endpoints](https://learn.microsoft.com/en-us/graph/deployments); this does not establish the Azure cloud for a particular Purview account. The commercial profile uses `login.microsoftonline.com` and `https://purview.azure.net/.default`. The government profile selects `login.microsoftonline.us`, expects a `.purview.azure.us` account, and **requires the operator to confirm and supply the actual Purview token scope**. Do not treat either profile as validated for your tenant until you run the preflight. If using a private endpoint, perform the trial from the approved network and verify private DNS.
+1. In the Azure portal, open the Purview account's **Properties** and [find its Atlas endpoint](https://learn.microsoft.com/en-us/purview/data-gov-api-atlas-2-2#atlas-endpoint). Use the account origin or the Atlas endpoint ending in `/datamap`, not the portal URL or a shared Unified Catalog API host. Set `cloud` based on **where the account is hosted**, not its Microsoft 365 plan. [Microsoft 365 GCC uses worldwide Graph endpoints](https://learn.microsoft.com/en-us/graph/deployments); this does not establish the Azure cloud for a particular Purview account. The commercial profile uses `login.microsoftonline.com` and `https://purview.azure.net/.default`. The government profile selects `login.microsoftonline.us`, expects a `.purview.azure.us` account, and **requires the operator to confirm and supply the actual Purview token scope**. Do not treat either profile as validated for your tenant until you run the preflight. If using a private endpoint, perform the trial from the approved network and verify private DNS.
 2. Register a dedicated single-tenant app. Use a certificate issued or approved by your security team. Start with **Data Reader** on the required collections, including any that restrict inheritance. Microsoft documents [Data Curator for the Catalog data plane](https://learn.microsoft.com/en-us/purview/data-gov-api-rest-data-plane#set-up-authentication-using-service-principal); if a read is refused, check the collection and obtain explicit approval before granting any write-capable role. Remove temporary access after the run. The tool uses catalog reads only, including the read-only search `POST`, and does not follow redirects.
 3. Configure `output_folder` as an existing, absolute path approved for these files. Do not use a Git checkout, OneDrive or another sync folder. Raw and CSV exports may contain internal infrastructure names, business descriptions, and personal identifiers. Do not attach them to a GitHub issue, paste them in chat, or share them with an unapproved party.
 
@@ -45,7 +45,11 @@ If needed, supply `AZURE_CLIENT_CERTIFICATE_PASSWORD` through your approved secr
 
 ## Run a small pilot
 
-Start with one known nonempty collection and one asset you can check in the classic portal. A table with a curated description and known columns is a good starting point. In the example below, replace `sample-collection-id` with your collection's short **ID**, not its display name, and `Orders` with the asset's exact name.
+Start with one known nonempty collection and one asset you can check in the classic portal. A table with a curated description and known columns is a good starting point.
+
+Run `python -m purview_export check` to list collections visible to the app with their IDs, display names, and parent IDs. The [List Collections API](https://learn.microsoft.com/en-us/rest/api/purview/accountdataplane/collections/list-collections) calls the ID `name` and the display name `friendlyName`. If listing is denied or your collection is not visible, ask your collection administrator for its exact ID. Using `--collection` without `--include-children` does not require the collection-list permission. Do not grant broader access just to enable discovery.
+
+Replace `sample-collection-id` below with the ID and `Orders` with the asset's exact name.
 
 ```text
 python -m purview_export check --collection sample-collection-id
@@ -54,9 +58,10 @@ python -m purview_export run --collection sample-collection-id
 python -m purview_export verify --run "<run folder printed by run>"
 ```
 
-- `check` probes search, entity details, type definitions, and glossary access. Term and lineage calls that lack a suitable sample are reported as not exercised. A visible sample is not proof of access to every collection.
+- `check --collection` probes search, entity details, type definitions, and glossary access. Term and lineage calls that lack a suitable sample are reported as not exercised. A visible sample is not proof of access to every collection.
 - `find` prints matching asset metadata to the local console. If you also use custom business assets, look up a representative one and add its `typeName` to `business_asset_types` in your local settings. Otherwise, leave the list empty.
-- `run --collection` searches **only the explicitly supplied collection IDs** for primary assets; add child and root collections explicitly. Definitions and glossary reads are account-level, and bulk entity/lineage responses can contain linked metadata outside the primary scope. Unresolved edges go in `external_references.csv`; add the linked target's collection explicitly if it is in the approved pilot scope.
+- For any of these scoped commands, you can use `--collection-name "Finance"` instead of `--collection` if the exact, case-sensitive display name resolves to one visible collection. If names are duplicated, use the ID. `find` and `run` accept repeated IDs or repeated names. Both search only the selected collections for primary assets unless you explicitly add `--include-children` to search their **visible** descendants as well. Definitions and glossary reads during a run are account-level, and bulk entity/lineage responses can contain linked metadata outside the primary scope. Unresolved edges go in `external_references.csv`; add the linked target's collection explicitly if it is in the approved pilot scope.
+- Review `csv/run_log.csv`. A collection expected to be empty passes if it returns zero hits. Zero hits without an expected count produce a note to check the ID and access; zero hits when records were expected are a gap. A malformed bulk entity is also a gap: the raw response and usable records are kept for review, but verification does not pass.
 - Compare the asset's exported ID, description, columns, glossary assignments, and applicable lineage with the portal. If you include a business asset, also verify its custom fields and links to tables and columns. The exporter preserves returned term hierarchy information but does not guarantee every parent was returned; compare any hierarchy you need to migrate with the portal and obtain an approved portal export or inventory if needed.
 
 ## Full export and refresh
@@ -96,7 +101,11 @@ python -m pip install ".[test]"
 python -m pytest
 ```
 
-Tests use made-up API responses and do not call Azure. The workflow runs on Windows and Linux with Python 3.12 and 3.14.
+| Coverage | Status |
+| --- | --- |
+| Automated tests | Synthetic Purview API responses on Windows and Linux with Python 3.12 and 3.14; no Azure connection |
+| Live Azure environments | No commercial or government account validation is documented here; run the scoped preflight in your environment |
+| Live portal and source coverage | No live portal or source-type compatibility is claimed; reconcile representative assets and linked metadata during the pilot |
 
 ## Report a problem
 
